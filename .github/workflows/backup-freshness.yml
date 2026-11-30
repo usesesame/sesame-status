@@ -1,0 +1,29 @@
+name: Backup freshness
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: backup-freshness
+  cancel-in-progress: false
+jobs:
+  check:
+    name: Check the newest off-site backup
+    if: ${{ vars.BACKUP_CHECK_ENABLED == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the check
+        run: node --test backup-check/check.test.mjs
+      - name: Check the bucket
+        run: node backup-check/check.mjs
+        env:
+          BACKUP_CHECK_URL: ${{ vars.BACKUP_CHECK_URL }}
+          BACKUP_CHECK_REGION: ${{ vars.BACKUP_CHECK_REGION }}
+          BACKUP_CHECK_ACCESS_KEY_ID: ${{ secrets.BACKUP_CHECK_ACCESS_KEY_ID }}
+          BACKUP_CHECK_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_CHECK_SECRET_ACCESS_KEY }}
