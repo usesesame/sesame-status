@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 
 export const MAX_AGE_HOURS = 26
+export const MIN_RETENTION_DAYS = 89
+export const BACKUP_SUFFIXES = ['.sql.gz.age', '.env.age']
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 const BUCKET_URL_CHARACTERS = /^[A-Za-z0-9._~:/-]+$/
 const REGION = /^[a-z0-9-]{1,64}$/
@@ -41,8 +43,22 @@ export function utcDay(ms) {
 export function listConfig(settings, day) {
   if (!/^\d{8}$/.test(day)) throw new Error('The day must be eight digits.')
   const prefix = encodeURIComponent(`${settings.prefix}sesame-${day}`)
+  return curlConfig(settings, `${settings.origin}/${settings.bucket}?list-type=2&prefix=${prefix}`)
+}
+
+export function backupKey(settings, stamp, suffix) {
+  if (!STAMP.test(stamp)) throw new Error('The backup name does not carry a UTC time.')
+  if (!BACKUP_SUFFIXES.includes(suffix)) throw new Error('The backup suffix is not one the check knows.')
+  return `${settings.prefix}sesame-${stamp}${suffix}`
+}
+
+export function retentionConfig(settings, stamp, suffix) {
+  return curlConfig(settings, `${settings.origin}/${settings.bucket}/${backupKey(settings, stamp, suffix)}?retention`)
+}
+
+function curlConfig(settings, url) {
   return [
-    `url = "${settings.origin}/${settings.bucket}?list-type=2&prefix=${prefix}"`,
+    `url = "${url}"`,
     `user = "${settings.accessKeyId}:${settings.secretAccessKey}"`,
     `aws-sigv4 = "aws:amz:${settings.region}:s3"`,
     `header = "x-amz-content-sha256: ${EMPTY_SHA256}"`,
@@ -109,15 +125,57 @@ export async function checkFreshness({ settings, now, list, maxAgeHours = MAX_AG
   return { ok: ageHours >= -1 && ageHours <= maxAgeHours, newest, ageHours }
 }
 
-async function main() {
-  const settings = readSettings(process.env)
-  const result = await checkFreshness({ settings, now: Date.now(), list: (config) => runCurl(config) })
+export function readRetention(xml) {
+  const text = String(xml).replace(/^\uFEFF?\s*<\?xml[^>]*\?>/, '').trim()
+  const unreadable = new Error('The bucket did not answer with one readable retention setting.')
+  const mode = '<Mode>\\s*([^<]*?)\\s*</Mode>'
+  const date = '<RetainUntilDate>\\s*([^<]*?)\\s*</RetainUntilDate>'
+  const match = text.match(new RegExp(`^<Retention(?:\\s[^>]*)?>\\s*(?:${mode}\\s*${date}|${date}\\s*${mode})\\s*</Retention>$`))
+  if (!match) throw unreadable
+  const [modeValue, dateValue] = match[1] !== undefined ? [match[1], match[2]] : [match[4], match[3]]
+  const parts = dateValue.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,9})?Z$/)
+  if (!parts) throw unreadable
+  const retainUntil = Date.parse(dateValue)
+  if (!Number.isFinite(retainUntil) || new Date(retainUntil).toISOString().slice(0, 19) !== parts[1]) throw unreadable
+  return { mode: modeValue, retainUntil }
+}
+
+export async function checkRetention({ settings, stamp, now, read, minDays = MIN_RETENTION_DAYS }) {
+  const required = Math.max(stampTime(stamp) + minDays * 86400000, now + (minDays - 1) * 86400000)
+  const objects = []
+  for (const suffix of BACKUP_SUFFIXES) {
+    const key = backupKey(settings, stamp, suffix)
+    let answer
+    try {
+      answer = await read(retentionConfig(settings, stamp, suffix))
+    } catch (error) {
+      throw new Error(`Reading the retention of ${key} failed, so the file may have no lock or the check key may lack readFileRetentions: ${error instanceof Error ? error.message : error}`)
+    }
+    const { mode, retainUntil } = readRetention(answer)
+    objects.push({ key, mode, retainUntil, ok: mode === 'COMPLIANCE' && retainUntil >= required })
+  }
+  return { ok: objects.every((object) => object.ok), objects }
+}
+
+export async function runCheck({ settings, now, read }) {
+  const result = await checkFreshness({ settings, now, list: read })
   if (result.newest === null) {
     throw new Error('No complete off-site backup from today or yesterday is in the bucket.')
   }
   const age = `${result.ageHours.toFixed(1)} hours`
   if (!result.ok) throw new Error(`The newest complete off-site backup is ${age} old, which is more than ${MAX_AGE_HOURS} hours.`)
-  process.stdout.write(`The newest complete off-site backup is ${age} old.\n`)
+  const retention = await checkRetention({ settings, stamp: result.newest, now, read })
+  const unlocked = retention.objects.filter((object) => !object.ok)
+  if (unlocked.length > 0) {
+    throw new Error(`The newest off-site backup is not locked in compliance mode for ${MIN_RETENTION_DAYS} days: ${unlocked.map((object) => `${object.key} is ${object.mode} until ${new Date(object.retainUntil).toISOString()}`).join(', ')}.`)
+  }
+  const lockedUntil = new Date(Math.min(...retention.objects.map((object) => object.retainUntil))).toISOString().slice(0, 10)
+  return `The newest complete off-site backup is ${age} old, and both of its files are locked in compliance mode until ${lockedUntil} or later.`
+}
+
+async function main() {
+  const message = await runCheck({ settings: readSettings(process.env), now: Date.now(), read: (config) => runCurl(config) })
+  process.stdout.write(`${message}\n`)
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
