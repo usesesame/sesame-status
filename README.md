@@ -1,8 +1,9 @@
 # [📈 Live Status](https://status.usesesame.app): <!--live status--> **🟩 All systems operational**
 
-This page shows whether the [Sesame](https://usesesame.app) website, API, account
-site and mail are up. GitHub checks them, not our own server, so this page keeps
-working when that server is down.
+This page shows whether the [Sesame](https://usesesame.app) website, API and account
+site are up, and whether the mail relay answers on port 587. It doesn't try to send or
+receive mail. GitHub does the checks, not our own server, so this page keeps working when
+that server is down.
 
 - [Status page](https://status.usesesame.app): what is up now and how it has been.
 - [Issues](https://github.com/usesesame/sesame-status/issues): past and current
@@ -25,6 +26,9 @@ working when that server is down.
 
 Edit [.upptimerc.yml](.upptimerc.yml). The table above, the graphs and the
 `history` folder update themselves, so don't edit them by hand.
+
+The check that warns before a certificate ends has its own list. Change `TARGETS` in
+[check.mjs](certificate-check/check.mjs) too when you add, move or remove an address.
 
 ## Licence
 
